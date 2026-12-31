@@ -19,37 +19,36 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "optimum-onnx[onnxruntime]" onnx onnxruntime huggingface_hub tokenizers transformers
+          pip install "optimum-onnx[onnxruntime]" "onnxruntime==1.22.0" onnx huggingface_hub tokenizers transformers
 
       - name: Export to ONNX (FP32)
         run: |
           optimum-cli export onnx --model "$SOURCE_MODEL" --task automatic-speech-recognition sidaama_onnx
 
       - name: Quantize to 4-bit MatMulNBits + build CTC tokenizer
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           cat > build_v2.py <<'EOF'
           import os, json, shutil, pathlib
           import onnx
-          from onnxruntime.quantization.matmul_4bits_quantizer import MatMul4BitsQuantizer
           from huggingface_hub import HfApi
           from tokenizers import Tokenizer, models, pre_tokenizers, decoders
+          from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
           src = pathlib.Path("sidaama_onnx")
           dst = pathlib.Path("sidaama_int4")
           dst.mkdir(exist_ok=True)
 
           print("1/4 Quantizing MatMul weights to 4-bit (MatMulNBits)...")
-          quant = MatMul4BitsQuantizer(
-              model_path=str(src / "model.onnx"),
-              block_size=128,
-              is_symmetric=True
-          )
-          quant.process()
-          onnx.save(quant.model, str(dst / "model.onnx"))
+          model = onnx.load(str(src / "model.onnx"))
+          quantizer = MatMulNBitsQuantizer(model=model)
+          quantizer.process()
+          quantizer.model.save_model_to_file(str(dst / "model.onnx"), use_external_data_format=False)
 
           print("2/4 Copying configs and processor files...")
           for f in src.glob("*.json"):
-              if f.name in ("tokenizer.json",):
+              if f.name == "tokenizer.json":
                   continue
               shutil.copy(f, dst)
 
@@ -69,10 +68,7 @@ jobs:
           tok.save(str(dst / "tokenizer.json"))
 
           tc_path = dst / "tokenizer_config.json"
-          if tc_path.exists():
-              tc = json.loads(tc_path.read_text(encoding="utf-8"))
-          else:
-              tc = {}
+          tc = json.loads(tc_path.read_text(encoding="utf-8")) if tc_path.exists() else {}
           tc["pad_token"] = pad_token
           tc["word_delimiter_token"] = delim_token
           tc_path.write_text(json.dumps(tc, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -97,5 +93,3 @@ jobs:
           print("Uploaded to https://huggingface.co/" + os.environ["TARGET_REPO"])
           EOF
           python build_v2.py
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
