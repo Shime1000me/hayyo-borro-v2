@@ -1,0 +1,101 @@
+name: Convert v2 model to 4-bit ONNX
+
+on:
+  workflow_dispatch:
+
+env:
+  SOURCE_MODEL: badrex/Ethio-ASR-multilingual-94M
+  TARGET_REPO: Shime1000me/hayyo-borro-onnx-v2
+
+jobs:
+  convert-q4:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: |
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "optimum-onnx[onnxruntime]" onnx onnxruntime huggingface_hub tokenizers transformers
+
+      - name: Export to ONNX (FP32)
+        run: |
+          optimum-cli export onnx --model "$SOURCE_MODEL" --task automatic-speech-recognition sidaama_onnx
+
+      - name: Quantize to 4-bit MatMulNBits + build CTC tokenizer
+        run: |
+          cat > build_v2.py <<'EOF'
+          import os, json, shutil, pathlib
+          import onnx
+          from onnxruntime.quantization.matmul_4bits_quantizer import MatMul4BitsQuantizer
+          from huggingface_hub import HfApi
+          from tokenizers import Tokenizer, models, pre_tokenizers, decoders
+
+          src = pathlib.Path("sidaama_onnx")
+          dst = pathlib.Path("sidaama_int4")
+          dst.mkdir(exist_ok=True)
+
+          print("1/4 Quantizing MatMul weights to 4-bit (MatMulNBits)...")
+          quant = MatMul4BitsQuantizer(
+              model_path=str(src / "model.onnx"),
+              block_size=128,
+              is_symmetric=True
+          )
+          quant.process()
+          onnx.save(quant.model, str(dst / "model.onnx"))
+
+          print("2/4 Copying configs and processor files...")
+          for f in src.glob("*.json"):
+              if f.name in ("tokenizer.json",):
+                  continue
+              shutil.copy(f, dst)
+
+          print("3/4 Building CTC-compatible tokenizer.json...")
+          vocab = json.loads((dst / "vocab.json").read_text(encoding="utf-8"))
+          pad_token = "[PAD]" if "[PAD]" in vocab else ("<pad>" if "<pad>" in vocab else list(vocab.keys())[0])
+          delim_token = "|" if "|" in vocab else " "
+          unk_token = "<unk>" if "<unk>" in vocab else ("[UNK]" if "[UNK]" in vocab else pad_token)
+
+          tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token=unk_token))
+          tok.pre_tokenizer = pre_tokenizers.Whitespace()
+          tok.decoder = decoders.CTC(
+              pad_token=pad_token,
+              word_delimiter_token=delim_token,
+              cleanup=True
+          )
+          tok.save(str(dst / "tokenizer.json"))
+
+          tc_path = dst / "tokenizer_config.json"
+          if tc_path.exists():
+              tc = json.loads(tc_path.read_text(encoding="utf-8"))
+          else:
+              tc = {}
+          tc["pad_token"] = pad_token
+          tc["word_delimiter_token"] = delim_token
+          tc_path.write_text(json.dumps(tc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+          (dst / "README.md").write_text(
+              "v2 4-bit MatMulNBits ONNX export of badrex/Ethio-ASR-multilingual-94M "
+              "with CTC tokenizer.json. Non-commercial; credit original authors.\n",
+              encoding="utf-8"
+          )
+
+          size_mb = (dst / "model.onnx").stat().st_size / 1e6
+          print(f"INT4 size: {size_mb:.1f} MB")
+
+          print("4/4 Uploading to Hugging Face...")
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo(repo_id=os.environ["TARGET_REPO"], exist_ok=True)
+          api.upload_folder(
+              repo_id=os.environ["TARGET_REPO"],
+              folder_path=str(dst),
+              path_in_repo="."
+          )
+          print("Uploaded to https://huggingface.co/" + os.environ["TARGET_REPO"])
+          EOF
+          python build_v2.py
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
