@@ -14,15 +14,14 @@ let recTimeout = null;
 let timerInterval = null;
 let seconds = 0;
 
-// v2 cache-bust worker
-const worker = new Worker("worker.js?v=7", { type: "module" });
+const worker = new Worker("worker.js?v=8", { type: "module" });
 worker.postMessage({ type: "load" });
 
 worker.onmessage = (e) => {
-  const { type, text, raw, error } = e.data;
+  const { type, text, raw, error, device } = e.data;
 
   if (type === "ready") {
-    statusEl.textContent = "";
+    statusEl.textContent = "Ready (" + (device || "wasm") + ")";
     recBtn.disabled = false;
   }
 
@@ -31,8 +30,12 @@ worker.onmessage = (e) => {
     resultEl.style.display = "block";
     copyBtn.style.display = "block";
     recBtn.disabled = false;
-    statusEl.textContent = "Done. Edit and copy.";
-    console.log("RAW:", JSON.stringify(raw));
+
+    if (!text) {
+      statusEl.textContent = "RAW: " + JSON.stringify(raw);
+    } else {
+      statusEl.textContent = "Done. Edit and copy.";
+    }
   }
 
   if (type === "error") {
@@ -58,7 +61,6 @@ function startTimer() {
   }, 1000);
 }
 
-// Native browser resampling to 16 kHz mono (no JS per-sample loop)
 async function decodeTo16kMono(blob) {
   const arrayBuffer = await blob.arrayBuffer();
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -79,7 +81,6 @@ async function decodeTo16kMono(blob) {
   const rendered = await offline.startRendering();
   const audio = new Float32Array(rendered.getChannelData(0));
 
-  // Fast peak normalize
   let peak = 0;
   for (let i = 0; i < audio.length; i++) {
     const v = Math.abs(audio[i]);
