@@ -11,8 +11,9 @@ let transcriber = null;
 function trimSilence(audio, sr = 16000) {
   if (!audio || audio.length < sr * 0.2) return audio;
 
-  const frame = Math.floor(sr * 0.02); // 20ms
+  const frame = Math.floor(sr * 0.02);
   const totalFrames = Math.floor(audio.length / frame);
+  if (totalFrames < 5) return audio;
 
   const rms = (f) => {
     let sum = 0;
@@ -27,14 +28,17 @@ function trimSilence(audio, sr = 16000) {
   let startFrame = 0;
   let endFrame = totalFrames - 1;
 
-  while (startFrame < endFrame && rms(startFrame) < 0.01) startFrame++;
-  while (endFrame > startFrame && rms(endFrame) < 0.01) endFrame--;
+  while (startFrame < endFrame && rms(startFrame) < 0.005) startFrame++;
+  while (endFrame > startFrame && rms(endFrame) < 0.005) endFrame--;
 
   const pad = Math.floor(sr * 0.1);
   const start = Math.max(0, startFrame * frame - pad);
   const end = Math.min(audio.length, (endFrame + 1) * frame + pad);
+  const trimmed = audio.slice(start, end);
 
-  return audio.slice(start, end);
+  // Safety: if trim removed almost everything, keep original
+  if (trimmed.length < sr * 0.2) return audio;
+  return trimmed;
 }
 
 function cleanTranscript(raw) {
@@ -42,7 +46,6 @@ function cleanTranscript(raw) {
   if (!s) return "";
 
   const tokens = s.split(/\s+/).filter(Boolean);
-
   const hasCtcArtifacts =
     /\[(PAD|SID|UNK)\]|<pad>/i.test(s) || s.includes("|");
   const isCharSpaced = tokens.length > 1 && tokens.every((t) => t.length === 1);
@@ -84,34 +87,30 @@ function cleanTranscript(raw) {
 }
 
 async function loadPipeline() {
-  const baseOptions = {
-    dtype: "fp32", // load root model.onnx as-is (already INT4 MatMulNBits)
-    subfolder: "",
-    model_file_name: "model",
-    revision: REVISION
-  };
-
-  const devices = [];
-  if (typeof navigator !== "undefined" && "gpu" in navigator) {
-    devices.push("webgpu");
-  }
-  devices.push("wasm");
-
+  // Force WASM first for v2 INT4 test; WebGPU fallback after
+  const devices = ["wasm", "webgpu"];
   let lastErr = null;
+
   for (const device of devices) {
     try {
       const p = await pipeline(
         "automatic-speech-recognition",
         HF_REPO,
-        { ...baseOptions, device }
+        {
+          device,
+          dtype: "fp32",
+          subfolder: "",
+          model_file_name: "model",
+          revision: REVISION
+        }
       );
-      return p;
+      return { pipeline: p, device };
     } catch (err) {
       lastErr = err;
-      console.warn("Pipeline failed on device:", device, err);
+      console.warn("Failed device:", device, err);
     }
   }
-  throw lastErr || new Error("Failed to load model on WebGPU or WASM");
+  throw lastErr || new Error("Failed to load pipeline");
 }
 
 self.onmessage = async (e) => {
@@ -119,25 +118,23 @@ self.onmessage = async (e) => {
 
   try {
     if (type === "load") {
-      transcriber = await loadPipeline();
-      self.postMessage({ type: "ready" });
+      const { pipeline: p, device } = await loadPipeline();
+      transcriber = p;
+      self.postMessage({ type: "ready", device });
     }
 
     if (type === "transcribe" && transcriber) {
       const trimmed = trimSilence(audio, 16000);
-      const durationSec = trimmed.length / 16000;
 
-      // Short clip: single pass, no overlap. Long clip: chunked.
-      const options =
-        durationSec > 20
-          ? { chunk_length_s: 20, stride_length_s: 3 }
-          : {};
+      const out = await transcriber(trimmed, {
+        chunk_length_s: 20,
+        stride_length_s: 3
+      });
 
-      const out = await transcriber(trimmed, options);
       const raw = out.text || "";
       const text = cleanTranscript(raw);
 
-      self.postMessage({ type: "result", text, raw });
+      self.postMessage({ type: "result", text, raw, audioLen: trimmed.length });
     }
   } catch (err) {
     self.postMessage({ type: "error", error: err?.message || String(err) });
