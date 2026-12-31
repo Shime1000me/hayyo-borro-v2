@@ -14,8 +14,8 @@ let recTimeout = null;
 let timerInterval = null;
 let seconds = 0;
 
-// Cache-bust worker
-const worker = new Worker("worker.js?v=6", { type: "module" });
+// v2 cache-bust worker
+const worker = new Worker("worker.js?v=7", { type: "module" });
 worker.postMessage({ type: "load" });
 
 worker.onmessage = (e) => {
@@ -58,37 +58,39 @@ function startTimer() {
   }, 1000);
 }
 
-function ensure16kMono(audioBuffer) {
-  if (audioBuffer.sampleRate === 16000) {
-    return audioBuffer.getChannelData(0);
-  }
+// Native browser resampling to 16 kHz mono (no JS per-sample loop)
+async function decodeTo16kMono(blob) {
+  const arrayBuffer = await blob.arrayBuffer();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const tmpCtx = new AudioCtx();
+
+  const decoded = await tmpCtx.decodeAudioData(arrayBuffer);
+  try { await tmpCtx.close(); } catch {}
 
   const targetRate = 16000;
-  const srcRate = audioBuffer.sampleRate;
-  const ratio = srcRate / targetRate;
-  const channels = audioBuffer.numberOfChannels;
-  const srcLen = audioBuffer.length;
+  const length = Math.max(1, Math.ceil(decoded.duration * targetRate));
+  const offline = new OfflineAudioContext(1, length, targetRate);
 
-  const mono = new Float32Array(srcLen);
-  for (let c = 0; c < channels; c++) {
-    const data = audioBuffer.getChannelData(c);
-    for (let i = 0; i < srcLen; i++) {
-      mono[i] += data[i] / channels;
-    }
+  const src = offline.createBufferSource();
+  src.buffer = decoded;
+  src.connect(offline.destination);
+  src.start(0);
+
+  const rendered = await offline.startRendering();
+  const audio = new Float32Array(rendered.getChannelData(0));
+
+  // Fast peak normalize
+  let peak = 0;
+  for (let i = 0; i < audio.length; i++) {
+    const v = Math.abs(audio[i]);
+    if (v > peak) peak = v;
+  }
+  if (peak > 0) {
+    const gain = 0.95 / peak;
+    for (let i = 0; i < audio.length; i++) audio[i] *= gain;
   }
 
-  const outLen = Math.floor(srcLen / ratio);
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = mono[idx] || 0;
-    const b = mono[idx + 1] || a;
-    out[i] = a + (b - a) * frac;
-  }
-
-  return out;
+  return audio;
 }
 
 async function startRecording() {
@@ -121,19 +123,9 @@ async function startRecording() {
         const blob = new Blob(audioChunks, {
           type: mediaRecorder.mimeType || "audio/webm"
         });
-        const arrayBuffer = await blob.arrayBuffer();
+        audioChunks = [];
 
-        let audioCtx;
-        try {
-          audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-        } catch {
-          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-
-        const decoded = await audioCtx.decodeAudioData(arrayBuffer);
-        const audio = ensure16kMono(decoded);
-
-        try { await audioCtx.close(); } catch {}
+        const audio = await decodeTo16kMono(blob);
 
         statusEl.textContent = "Transcribing on-device…";
         recBtn.disabled = true;
